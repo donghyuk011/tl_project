@@ -1,0 +1,93 @@
+# NoShut - 모니터링 대상 서비스 (웹 · 앱 · DB)
+# 실행: cp .env.example .env  →  비밀번호 수정  →  docker compose up -d --build
+
+name: noshut
+
+services:
+  # ───────────── Web: nginx (리버스 프록시 + 정적 페이지) ─────────────
+  web:
+    image: nginx:1.27-alpine
+    ports:
+      - "${WEB_PORT:-80}:80"          # 외부에 노출되는 유일한 포트
+    volumes:
+      - ./web/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./web/html:/usr/share/nginx/html:ro
+      - ./logs/nginx:/var/log/nginx
+    depends_on:
+      app:
+        condition: service_healthy
+    networks: [front, back]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/stub_status"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: "no"   # 일부러 끔: 복구는 우리 복구 시스템이 담당
+
+  # ───────────── App: Flask API ─────────────
+  app:
+    build: ./app
+    environment:
+      DB_HOST: db
+      DB_PORT: "3306"
+      DB_NAME: ${MYSQL_DATABASE}
+      DB_USER: ${MYSQL_USER}
+      DB_PASSWORD: ${MYSQL_PASSWORD}
+      DEBUG_ENDPOINTS: ${DEBUG_ENDPOINTS:-true}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [back]
+    healthcheck:
+      # liveness만 확인 (DB 장애로 앱 컨테이너까지 unhealthy가 되지 않도록)
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/livez', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: "no"
+
+  # ───────────── DB: MySQL ─────────────
+  db:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      EXPORTER_DB_PASSWORD: ${EXPORTER_DB_PASSWORD}
+    volumes:
+      - db-data:/var/lib/mysql
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+      - ./db/conf/my.cnf:/etc/mysql/conf.d/custom.cnf:ro
+    networks: [back]
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: "no"
+
+  # ───────────── Exporters (Prometheus 담당과 연결되는 지점) ─────────────
+  nginx-exporter:
+    image: nginx/nginx-prometheus-exporter:1.3.0
+    command: ["--nginx.scrape-uri=http://web:8080/stub_status"]
+    depends_on: [web]
+    networks: [back]          # 메트릭: http://nginx-exporter:9113/metrics
+
+  mysqld-exporter:
+    image: prom/mysqld-exporter:v0.15.1
+    command: ["--mysqld.address=db:3306", "--mysqld.username=exporter"]
+    environment:
+      MYSQLD_EXPORTER_PASSWORD: ${EXPORTER_DB_PASSWORD}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [back]          # 메트릭: http://mysqld-exporter:9104/metrics
+
+networks:
+  front:
+  back:
+
+volumes:
+  db-data:

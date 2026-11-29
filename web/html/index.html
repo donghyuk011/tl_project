@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NoShut 방명록</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; color: #222; }
+  h1 { margin-bottom: 4px; }
+  #status { font-size: 14px; margin-bottom: 24px; }
+  .ok { color: #1a7f37; } .fail { color: #cf222e; }
+  form { display: flex; gap: 8px; margin-bottom: 24px; }
+  input { padding: 8px; border: 1px solid #ccc; border-radius: 6px; }
+  #name { width: 100px; } #content { flex: 1; }
+  button { padding: 8px 14px; border: 0; border-radius: 6px; background: #222; color: #fff; cursor: pointer; }
+  li { padding: 8px 0; border-bottom: 1px solid #eee; list-style: none; }
+  .meta { color: #888; font-size: 12px; }
+  ul { padding: 0; }
+</style>
+</head>
+<body>
+  <h1>NoShut 방명록</h1>
+  <div id="status">상태 확인 중...</div>
+
+  <form id="form">
+    <input id="name" placeholder="이름" maxlength="30" required>
+    <input id="content" placeholder="메시지" maxlength="300" required>
+    <button>남기기</button>
+  </form>
+
+  <ul id="list"></ul>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+async function checkHealth() {
+  try {
+    const res = await fetch('/health');
+    const body = await res.json();
+    $('status').className = res.ok ? 'ok' : 'fail';
+    $('status').textContent = `웹 ok · 앱 ${body.app} · DB ${body.db}`;
+  } catch {
+    $('status').className = 'fail';
+    $('status').textContent = '앱 서버에 연결할 수 없습니다';
+  }
+}
+
+async function load() {
+  const list = $('list');
+  try {
+    const res = await fetch('/api/messages');
+    if (!res.ok) throw new Error();
+    const rows = await res.json();
+    list.replaceChildren(...rows.map((r) => {
+      const li = document.createElement('li');
+      const text = document.createElement('div');
+      const meta = document.createElement('div');
+      text.textContent = `${r.name}: ${r.content}`;   // textContent로 XSS 방지
+      meta.className = 'meta';
+      meta.textContent = new Date(r.created_at).toLocaleString('ko-KR');
+      li.append(text, meta);
+      return li;
+    }));
+  } catch {
+    list.textContent = '메시지를 불러오지 못했습니다.';
+  }
+}
+
+$('form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const res = await fetch('/api/messages', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: $('name').value, content: $('content').value }),
+  });
+  if (res.ok) { $('content').value = ''; load(); }
+  else alert('저장 실패');
+});
+
+checkHealth(); load();
+setInterval(checkHealth, 5000);
+</script>
+</body>
+</html>
