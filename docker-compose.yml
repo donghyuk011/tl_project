@@ -101,6 +101,50 @@ services:
     networks: [back]          # 메트릭: http://mysqld-exporter:9104/metrics
     restart: unless-stopped
 
+  # ═════════════ 모니터링 ═════════════
+  prometheus:
+    image: prom/prometheus:v3.14.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --storage.tsdb.retention.size=2GB
+    ports:
+      # Prometheus UI는 서버 로컬에서만 열기. 원격 접속은 SSH 터널 사용
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks: [back]
+    restart: unless-stopped
+
+  node-exporter:
+    image: quay.io/prometheus/node-exporter:v1.13.1
+    command:
+      - --path.rootfs=/host
+    network_mode: host
+    pid: host
+    volumes:
+      - "/:/host:ro,rslave"
+    restart: unless-stopped
+
+  cadvisor:
+    image: ghcr.io/google/cadvisor:v0.61.1
+    # cAdvisor는 호스트의 컨테이너/cgroup 정보를 읽어야 합니다.
+    privileged: true
+    devices:
+      - "/dev/kmsg:/dev/kmsg"
+    volumes:
+      - "/:/rootfs:ro"
+      - "/var/run:/var/run:ro"
+      - "/sys:/sys:ro"
+      - "/var/lib/docker:/var/lib/docker:ro"
+      - "/dev/disk:/dev/disk:ro"
+    networks: [back]
+    restart: unless-stopped
+
 networks:
   front:
   back:
@@ -108,3 +152,4 @@ networks:
 volumes:
   db-data:
   file-data:
+  prometheus-data:

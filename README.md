@@ -8,7 +8,8 @@
 ├─ 웹 서버   web (nginx) + web-app (Flask)  → "자료실" 사이트 (글 + 첨부파일)
 ├─ 파일 서버 file (file-api)                  → 첨부파일 저장 (용량 한도)
 ├─ DB 서버   db (MySQL 8.4)                   → 글과 파일 정보 저장
-└─ 감시·복구 Prometheus · Grafana · Alertmanager · 복구 서버   ← 팀원 작업 예정
+├─ 모니터링 Prometheus · Node Exporter · cAdvisor → 서비스·호스트·컨테이너 지표 수집
+└─ Grafana · Alertmanager · 복구 서버             ← 추가 작업 예정
 ```
 
 ```
@@ -34,6 +35,7 @@ docker compose ps
 - `.env`의 비밀번호 세 개는 **서로 다르게**, `$` 문자는 쓰지 않기
 - web, web-app, file, db가 `healthy`가 되면 브라우저에서 접속
 - 80번 포트를 다른 프로그램이 쓰고 있으면 `.env`에서 `WEB_PORT=8000`으로 바꾸고 `http://localhost:8000`
+- Prometheus UI는 서버 안에서 `http://127.0.0.1:9090`으로 접근 (원격 접속은 SSH 터널 사용)
 
 | 명령 | 설명 |
 |---|---|
@@ -42,6 +44,15 @@ docker compose ps
 | `docker compose down -v` | 끄고 **DB·파일 데이터까지 삭제** (DB 구조가 바뀌었을 때만) |
 | `docker compose logs --tail 30 web-app` | 최근 로그 보기 (web, file, db도 가능) |
 | `docker stats --no-stream` | 서버별 CPU·메모리 |
+
+## 모니터링
+
+- Prometheus가 web-app, file, nginx-exporter, mysqld-exporter, Node Exporter, cAdvisor의 메트릭을 15초마다 수집합니다.
+- Prometheus UI의 **Status → Targets**에서 각 수집 대상 상태를 확인할 수 있고, `up` 지표가 1이면 수집 성공, 0이면 실패입니다.
+- Node Exporter는 호스트 네트워크를 사용하므로 서버 방화벽/클라우드 보안 그룹에서 **9100 포트를 외부에 허용하지 마세요**.
+- cAdvisor는 Docker 및 호스트의 cgroup 정보를 읽기 위해 호스트 경로를 마운트하고 높은 권한으로 실행됩니다. 신뢰하는 서버에서만 사용하고, 8080 포트는 외부에 공개하지 마세요.
+- Prometheus 데이터는 `prometheus-data` 볼륨에 저장되며 보관 기간은 15일, 최대 저장 크기는 2GB입니다.
+- 서버 밖에서 Prometheus UI를 보려면 로컬 PC에서 SSH 포트 전달을 엽니다: `ssh -L 9090:127.0.0.1:9090 사용자@서버주소` 후 PC 브라우저에서 `http://127.0.0.1:9090`에 접속합니다.
 
 ## 화면
 
@@ -60,8 +71,11 @@ docker compose ps
 | db | `db:3306` | 없음 |
 | nginx-exporter | `nginx-exporter:9113/metrics` | 없음 |
 | mysqld-exporter | `mysqld-exporter:9104/metrics` | 없음 |
+| Prometheus | `prometheus:9090` | `127.0.0.1:9090` (서버 로컬만) |
+| cAdvisor | `cadvisor:8080/metrics` | 없음 |
+| Node Exporter | 호스트 네트워크 `:9100/metrics` | Compose 포트 매핑 없음; 방화벽에서 외부 차단 |
 
-Prometheus·Grafana·복구 서버는 같은 compose에 서비스로 추가하고 `networks: [back]`을 붙이면 위 주소로 접근돼요.
+Grafana·복구 서버는 같은 compose에 서비스로 추가하고 `networks: [back]`을 붙이면 위 주소로 접근돼요.
 따로 띄우려면 외부 네트워크 `noshut_back`에 연결하세요.
 
 ### Prometheus 수집 대상 (문성준)
@@ -169,6 +183,6 @@ scripts/chaos.sh
 ```
 
 ## TODO
-- [ ] Prometheus·Grafana·Alertmanager 추가 (문성준)
+- [ ] Grafana·Alertmanager 추가 (문성준)
 - [ ] 복구 서버 추가 (duskwest)
 - [ ] 호스팅
