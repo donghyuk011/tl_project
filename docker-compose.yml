@@ -34,6 +34,7 @@ services:
       DB_USER: ${MYSQL_USER}
       DB_PASSWORD: ${MYSQL_PASSWORD}
       FILE_SERVER_URL: http://file:5000
+      PROMETHEUS_URL: http://prometheus:9090
       MAX_FILE_MB: ${MAX_FILE_MB:-10}
       DEBUG_ENDPOINTS: ${DEBUG_ENDPOINTS:-true}
     networks: [back]

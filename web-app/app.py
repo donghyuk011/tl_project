@@ -11,6 +11,7 @@
 - /debug/*                  : 시연용 장애 유발 (DEBUG_ENDPOINTS=true일 때만, 외부 차단)
 """
 import logging
+import math
 import os
 import re
 import threading
@@ -42,6 +43,7 @@ DB_CONFIG = dict(
     init_command="SET time_zone = '+00:00'",   # UTC로 주고받고 브라우저가 한국 시간으로 표시
 )
 FILE_URL = os.getenv("FILE_SERVER_URL", "http://file:5000")
+PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "http://prometheus:9090").rstrip("/")
 MAX_FILE_BYTES = int(os.getenv("MAX_FILE_MB", "10")) * 1024 * 1024
 DEBUG_ENABLED = os.getenv("DEBUG_ENDPOINTS", "false").lower() == "true"
 ID_RE = re.compile(r"^[a-f0-9]{32}$")
@@ -250,12 +252,17 @@ def check_file():
 
 @app.get("/health")
 def health():
+    body, status = _health_snapshot()
+    return jsonify(body), status
+
+
+def _health_snapshot():
     if _slow_ms:
         time.sleep(_slow_ms / 1000)
 
     with _health_lock:
         if time.time() - _health_cache["at"] < HEALTH_TTL:
-            return jsonify(_health_cache["body"]), _health_cache["status"]
+            return _health_cache["body"], _health_cache["status"]
 
         db_future = _pool.submit(check_db)
         file_future = _pool.submit(check_file)
@@ -276,7 +283,150 @@ def health():
         }
         status = 200 if (db_ok and file_ok) else 503
         _health_cache.update(at=time.time(), body=body, status=status)
-        return jsonify(body), status
+        return body, status
+
+
+_dashboard_pool = ThreadPoolExecutor(max_workers=8)
+_SERVICE_IDS = ("web", "web-app", "file", "db")
+
+
+def _prometheus_query(expression):
+    try:
+        response = requests.get(
+            f"{PROMETHEUS_URL}/api/v1/query",
+            params={"query": expression},
+            timeout=(1, 3),
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if payload.get("status") != "success":
+            return []
+        return payload.get("data", {}).get("result", [])
+    except (requests.RequestException, ValueError) as e:
+        log.debug("Prometheus 조회 실패: %s", e)
+        return []
+
+
+def _sample_value(row):
+    try:
+        value = float(row["value"][1])
+        return value if math.isfinite(value) else None
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+
+
+def _first_value(rows):
+    return _sample_value(rows[0]) if rows else None
+
+
+def _service_metric_values(rows):
+    values = {}
+    for row in rows:
+        labels = row.get("metric", {})
+        service = labels.get("container_label_com_docker_compose_service")
+        if service not in _SERVICE_IDS:
+            name = labels.get("name", "").strip("/")
+            service = next(
+                (sid for sid in _SERVICE_IDS
+                 if re.search(r"(?:^|[-/])" + re.escape(sid) + r"-\d+$", name)),
+                None,
+            )
+        value = _sample_value(row)
+        if service in _SERVICE_IDS and value is not None:
+            values[service] = values.get(service, 0.0) + value
+    return values
+
+
+@app.get("/api/dashboard")
+def dashboard():
+    health_body, _ = _health_snapshot()
+    expressions = {
+        "host_up": 'up{job="host"}',
+        "host_cpu": '100 * (1 - avg(rate(node_cpu_seconds_total{job="host",mode="idle"}[1m])))',
+        "memory_total": 'node_memory_MemTotal_bytes{job="host"}',
+        "memory_available": 'node_memory_MemAvailable_bytes{job="host"}',
+        "disk_total": 'sum(node_filesystem_size_bytes{job="host",mountpoint="/",fstype!~"tmpfs|overlay"})',
+        "disk_available": 'sum(node_filesystem_avail_bytes{job="host",mountpoint="/",fstype!~"tmpfs|overlay"})',
+        "uptime": 'node_time_seconds{job="host"} - node_boot_time_seconds{job="host"}',
+        "load1": 'node_load1{job="host"}',
+        "container_cpu": 'sum by (name) (rate(container_cpu_usage_seconds_total{image!=""}[1m])) * 100',
+        "container_memory": 'container_memory_working_set_bytes{image!=""}',
+        "web_requests": 'rate(nginx_http_requests_total{job="nginx"}[1m])',
+        "app_latency": 'sum(rate(noshut_http_request_seconds_sum{job="web-app"}[5m])) / sum(rate(noshut_http_request_seconds_count{job="web-app"}[5m]))',
+        "file_used": 'noshut_file_storage_used_bytes{job="file"}',
+        "file_limit": 'noshut_file_storage_limit_bytes{job="file"}',
+        "file_count": 'noshut_file_count{job="file"}',
+        "db_threads": 'mysql_global_status_threads_connected{job="mysql"}',
+    }
+    futures = {
+        key: _dashboard_pool.submit(_prometheus_query, expression)
+        for key, expression in expressions.items()
+    }
+    results = {}
+    for key, future in futures.items():
+        try:
+            results[key] = future.result(timeout=4)
+        except Exception as e:
+            log.debug("대시보드 지표 조회 시간 초과 (%s): %s", key, e)
+            results[key] = []
+
+    def value(key):
+        return _first_value(results.get(key, []))
+
+    memory_total = value("memory_total")
+    memory_available = value("memory_available")
+    disk_total = value("disk_total")
+    disk_available = value("disk_available")
+    host_up = value("host_up")
+    host = {
+        "status": "ok" if host_up == 1 else ("fail" if host_up == 0 else "unknown"),
+        "cpuPct": value("host_cpu"),
+        "memoryTotalBytes": memory_total,
+        "memoryUsedBytes": max(0, memory_total - memory_available)
+            if memory_total is not None and memory_available is not None else None,
+        "diskTotalBytes": disk_total,
+        "diskUsedBytes": max(0, disk_total - disk_available)
+            if disk_total is not None and disk_available is not None else None,
+        "uptimeSeconds": value("uptime"),
+        "load1": value("load1"),
+    }
+
+    container_cpu = _service_metric_values(results.get("container_cpu", []))
+    container_memory = _service_metric_values(results.get("container_memory", []))
+    file_used = value("file_used")
+    file_limit = value("file_limit")
+    file_pct = health_body.get("file_disk_used_pct")
+    if file_pct is None and file_used is not None and file_limit:
+        file_pct = round(file_used / file_limit * 100, 1)
+
+    services = [
+        {
+            "id": "web", "name": "웹 게이트웨이", "technology": "Nginx",
+            "status": "ok", "cpuPct": container_cpu.get("web"),
+            "memoryBytes": container_memory.get("web"),
+            "detail": {"label": "요청 처리량", "value": value("web_requests"), "unit": "req/s"},
+        },
+        {
+            "id": "web-app", "name": "웹 애플리케이션", "technology": "Flask",
+            "status": "ok", "cpuPct": container_cpu.get("web-app"),
+            "memoryBytes": container_memory.get("web-app"),
+            "detail": {"label": "평균 응답 시간", "value": value("app_latency"), "unit": "s"},
+        },
+        {
+            "id": "file", "name": "파일 서버", "technology": "File API",
+            "status": health_body.get("file", "unknown"),
+            "cpuPct": container_cpu.get("file"), "memoryBytes": container_memory.get("file"),
+            "storagePct": file_pct, "storageUsedBytes": file_used,
+            "storageLimitBytes": file_limit, "fileCount": value("file_count"),
+        },
+        {
+            "id": "db", "name": "데이터베이스", "technology": "MySQL",
+            "status": health_body.get("db", "unknown"),
+            "cpuPct": container_cpu.get("db"), "memoryBytes": container_memory.get("db"),
+            "detail": {"label": "활성 연결", "value": value("db_threads"), "unit": "개"},
+        },
+    ]
+    return jsonify({"sampledAt": time.time(), "host": host, "services": services})
 
 
 @app.get("/livez")
