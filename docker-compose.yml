@@ -117,8 +117,6 @@ services:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
       - prometheus-data:/prometheus
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     networks: [back]
     restart: unless-stopped
 
@@ -171,10 +169,10 @@ services:
     image: quay.io/prometheus/node-exporter:v1.13.1
     command:
       - --path.rootfs=/host
-    network_mode: host
+    networks: [back]
     pid: host
     volumes:
-      - "/:/host:ro,rslave"
+      - "/:/host:ro"
     restart: unless-stopped
 
   cadvisor:
