@@ -1,6 +1,13 @@
 groups:
   - name: noshut
     rules:
+      - alert: ManualIntervention
+        expr: noshut_recovery_open{result=~"escalated|cooldown"} > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: '자동 복구 중단. 담당자 확인 필요'
+
       - alert: ServiceDown
         expr: probe_success{job="probe",check="live"} == 0
         for: 30s
@@ -37,7 +44,9 @@ groups:
           summary: '웹 앱 CPU 사용량 0.8 코어 초과'
 
       - alert: AppSlow
-        expr: probe_duration_seconds{job="probe",check="end-to-end"} > 4
+        expr: |
+          probe_duration_seconds{job="probe",check="end-to-end"} > 4
+          unless probe_http_status_code{job="probe",check="end-to-end"} == 503
         for: 30s
         labels:
           severity: critical

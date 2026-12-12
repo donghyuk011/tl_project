@@ -141,6 +141,16 @@ services:
     networks: [back]
     restart: unless-stopped
 
+  recovery:
+    build: ./recovery
+    environment:
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME}
+      RECOVERY_ENABLED: "false"
+    volumes:
+      - recovery-data:/data
+    networks: [back]
+    restart: unless-stopped
+
   node-exporter:
     image: quay.io/prometheus/node-exporter:v1.13.1
     command:
@@ -175,3 +185,4 @@ volumes:
   file-data:
   prometheus-data:
   alertmanager-data:
+  recovery-data:
