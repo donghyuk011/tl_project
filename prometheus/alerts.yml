@@ -1,0 +1,62 @@
+groups:
+  - name: noshut
+    rules:
+      - alert: ServiceDown
+        expr: probe_success{job="probe",check="live"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: '{{ $labels.service }} 서비스 응답 없음'
+
+      - alert: StorageFull
+        expr: noshut_file_storage_used_bytes{job="file"} >= noshut_file_storage_limit_bytes{job="file"}
+        for: 30s
+        labels:
+          severity: critical
+          service: file
+        annotations:
+          summary: '파일 서버 저장 한도 도달'
+
+      - alert: AppMemoryHigh
+        expr: process_resident_memory_bytes{job="web-app"} > 256 * 1024 * 1024
+        for: 1m
+        labels:
+          severity: critical
+          service: web-app
+        annotations:
+          summary: '웹 앱 RSS 256 MiB 초과'
+
+      - alert: AppCpuHigh
+        expr: rate(process_cpu_seconds_total{job="web-app"}[1m]) > 0.8
+        for: 30s
+        labels:
+          severity: warning
+          service: web-app
+        annotations:
+          summary: '웹 앱 CPU 사용량 0.8 코어 초과'
+
+      - alert: AppSlow
+        expr: probe_duration_seconds{job="probe",check="end-to-end"} > 4
+        for: 30s
+        labels:
+          severity: critical
+          service: web-app
+        annotations:
+          summary: '통합 상태 확인에 4초 초과'
+
+      - alert: HealthFailed
+        expr: probe_success{job="probe",check="end-to-end"} == 0
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: '통합 상태 확인 실패'
+
+      - alert: ScrapeFailed
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $labels.job }} 지표 수집 실패'

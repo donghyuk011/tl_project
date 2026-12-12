@@ -1,0 +1,42 @@
+rule_files: [alerts.yml]
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'probe_success{job="probe",service="db",check="live"}'
+        values: '1 0 1 0 0 0 1'
+      - series: 'noshut_file_storage_used_bytes{job="file"}'
+        values: '50 100 100 100 100'
+      - series: 'noshut_file_storage_limit_bytes{job="file"}'
+        values: '100x4'
+      - series: 'process_resident_memory_bytes{job="web-app"}'
+        values: '300000000x4'
+      - series: 'probe_duration_seconds{job="probe",check="end-to-end",service="web-app"}'
+        values: '5x4'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: ServiceDown
+        exp_alerts: []
+      - eval_time: 75s
+        alertname: ServiceDown
+        exp_alerts:
+          - exp_labels: {job: probe, check: live, service: db, severity: critical}
+            exp_annotations: {summary: 'db 서비스 응답 없음'}
+      - eval_time: 90s
+        alertname: ServiceDown
+        exp_alerts: []
+      - eval_time: 45s
+        alertname: StorageFull
+        exp_alerts:
+          - exp_labels: {job: file, service: file, severity: critical}
+            exp_annotations: {summary: '파일 서버 저장 한도 도달'}
+      - eval_time: 1m
+        alertname: AppMemoryHigh
+        exp_alerts:
+          - exp_labels: {job: web-app, service: web-app, severity: critical}
+            exp_annotations: {summary: '웹 앱 RSS 256 MiB 초과'}
+      - eval_time: 30s
+        alertname: AppSlow
+        exp_alerts:
+          - exp_labels: {job: probe, check: end-to-end, service: web-app, severity: critical}
+            exp_annotations: {summary: '통합 상태 확인에 4초 초과'}
