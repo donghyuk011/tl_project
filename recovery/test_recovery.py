@@ -45,6 +45,12 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(actions.recover("StorageFull", "file", True), "escalated")
         post.assert_called_once_with("http://file:5000/debug/reset", timeout=5)
 
+    @patch("actions.requests.get")
+    def test_failed_storage_check_is_not_success(self, get):
+        get.return_value.status_code = 500
+        with self.assertRaises(RuntimeError):
+            actions.faulty("StorageFull", "file")
+
 
 class InboxTests(unittest.TestCase):
     def setUp(self):
@@ -81,6 +87,15 @@ class InboxTests(unittest.TestCase):
         self.send(self.item, dict(self.item, status="resolved"), self.item)
         self.assertFalse(self.inbox.process_one())
         self.assertIsNotNone(self.events()[0]["resolved"])
+
+    def test_dry_run_and_resolution_metrics(self):
+        self.send(self.item)
+        Inbox(self.path, False).process_one()
+        metric = 'noshut_recovery_open{result="dry_run"} 1'
+        self.assertIn(metric, self.client.get("/metrics").text)
+        self.send(dict(self.item, status="resolved"))
+        self.assertNotIn(metric, self.client.get("/metrics").text)
+        self.assertEqual(self.events()[0]["result"], "dry_run")
 
     @patch("app.recover", side_effect=RuntimeError("docker offline"))
     def test_failure_is_recorded(self, recover):

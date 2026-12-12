@@ -37,7 +37,11 @@ def faulty(alert, service):
         return not reachable(service)
     if alert == "StorageFull":
         reply = requests.get(FILE + "/health", timeout=3)
-        return reply.status_code == 503 and reply.json()["disk_used_pct"] >= 100
+        if reply.status_code == 200 and reply.json()["status"] == "ok":
+            return False
+        if reply.status_code == 503 and reply.json()["disk_used_pct"] >= 100:
+            return True
+        raise RuntimeError("storage health could not be confirmed")
     if alert == "AppMemoryHigh":
         reply = requests.get(APP + "/metrics", timeout=3)
         reply.raise_for_status()
@@ -90,6 +94,6 @@ def recover(alert, service, enabled):
         restart(service)
         for _ in range(15):
             time.sleep(2)
-            if reachable(service) and not faulty(alert, service):
+            if reachable(service) and (alert == "ServiceDown" or not faulty(alert, service)):
                 return "restarted"
     return "escalated"

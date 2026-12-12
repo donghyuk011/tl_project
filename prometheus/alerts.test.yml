@@ -3,6 +3,30 @@ evaluation_interval: 15s
 tests:
   - interval: 15s
     input_series:
+      - series: 'probe_duration_seconds{job="probe",check="end-to-end",service="web-app"}'
+        values: '5x6'
+      - series: 'probe_http_status_code{job="probe",check="end-to-end",service="web-app"}'
+        values: '503x6'
+      - series: 'noshut_recovery_open{job="recovery",result="escalated"}'
+        values: '1x6'
+      - series: 'process_cpu_seconds_total{job="web-app"}'
+        values: '0+15x6'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: AppSlow
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: ManualIntervention
+        exp_alerts:
+          - exp_labels: {job: recovery, result: escalated, severity: critical}
+            exp_annotations: {summary: '자동 복구 중단. 담당자 확인 필요'}
+      - eval_time: 90s
+        alertname: AppCpuHigh
+        exp_alerts:
+          - exp_labels: {job: web-app, service: web-app, severity: warning}
+            exp_annotations: {summary: '웹 앱 CPU 사용량 0.8 코어 초과'}
+  - interval: 15s
+    input_series:
       - series: 'probe_success{job="probe",service="db",check="live"}'
         values: '1 0 1 0 0 0 1'
       - series: 'noshut_file_storage_used_bytes{job="file"}'

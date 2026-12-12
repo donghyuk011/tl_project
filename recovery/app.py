@@ -24,7 +24,8 @@ class Inbox:
                 result TEXT, received INTEGER, attempted INTEGER, resolved INTEGER,
                 PRIMARY KEY (fingerprint, started))""")
             # The worker may have exited between a Docker action and its verification.
-            db.execute("UPDATE incidents SET result='escalated' WHERE result='running'")
+            db.execute("UPDATE incidents SET result='escalated',attempted=? WHERE result='running'",
+                       (int(time.time()),))
 
     @contextmanager
     def connect(self):
