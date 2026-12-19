@@ -5,11 +5,13 @@
 
 ```
 큰 서버 (호스트)
-├─ 웹 서버   web (nginx) + web-app (Flask)  → "자료실" 사이트 (글 + 첨부파일)
+├─ 웹 서버   web (nginx) + web-app (Flask)  → 운영 대시보드와 자료실 API
 ├─ 파일 서버 file (file-api)                  → 첨부파일 저장 (용량 한도)
 ├─ DB 서버   db (MySQL 8.4)                   → 글과 파일 정보 저장
 ├─ 모니터링 Prometheus · Node Exporter · cAdvisor → 서비스·호스트·컨테이너 지표 수집
-└─ Grafana · Alertmanager · 복구 서버             ← 추가 작업 예정
+├─ Blackbox Exporter → 서비스별 응답과 웹 전체 경로 확인
+├─ Grafana → 서비스·자원·복구 대시보드
+└─ Prometheus 경보 → Alertmanager → recovery → 조치 결과 기록
 ```
 
 ```
@@ -32,10 +34,12 @@ docker compose up -d --build
 docker compose ps
 ```
 
-- `.env`의 비밀번호 세 개는 **서로 다르게**, `$` 문자는 쓰지 않기
+- `.env`의 DB 비밀번호 3개와 Grafana 비밀번호는 최초 실행 전 **서로 다르게**, `$` 문자는 쓰지 않기
 - web, web-app, file, db가 `healthy`가 되면 브라우저에서 접속
 - 80번 포트를 다른 프로그램이 쓰고 있으면 `.env`에서 `WEB_PORT=8000`으로 바꾸고 `http://localhost:8000`
 - Prometheus UI는 서버 안에서 `http://127.0.0.1:9090`으로 접근 (원격 접속은 SSH 터널 사용)
+- [Grafana 대시보드](http://127.0.0.1:3000/d/noshut)는 최초 계정 `admin`과 `GRAFANA_ADMIN_PASSWORD`로 로그인합니다. 기존 `.env`에도 이 값을 추가하세요. 최초 실행 후에는 Grafana에서 비밀번호를 관리합니다.
+- [Alertmanager](http://127.0.0.1:9093)에서 현재 경보를 확인합니다.
 
 | 명령 | 설명 |
 |---|---|
@@ -45,20 +49,59 @@ docker compose ps
 | `docker compose logs --tail 30 web-app` | 최근 로그 보기 (web, file, db도 가능) |
 | `docker stats --no-stream` | 서버별 CPU·메모리 |
 
+## 자동 복구 켜기
+
+기본 실행은 **기록 전용**입니다. 복구 서버는 경보와 이력을 저장합니다.
+실제 조치를 시연할 때만 아래 명령으로 실행하세요. 추가 설정은 recovery에 Docker 호스트 제어 권한을 부여합니다. 신뢰하는 실습 환경에서만 사용하세요.
+
+```cmd
+docker compose -f docker-compose.yml -f compose.recovery.yml up -d --build
+docker compose logs -f recovery
+```
+
+기록 전용으로 돌아가려면 `docker compose up -d recovery`를 실행하세요. 같은 경보를 다시 받아도 과거 조치를 재실행하지 않으므로 모드 전환 후 새 장애로 시험하세요.
+계획 정비 전에는 기록 전용으로 전환하세요. 자동 복구가 켜져 있으면 수동으로 중단한 서비스도 재시작됩니다.
+
+### 복구 판정 및 확인
+
+1. Prometheus가 15초마다 수집·평가합니다. Blackbox Exporter는 Nginx 첫 화면, 웹 앱·파일 서버의 `/livez`, DB TCP, Nginx를 거친 `/health`를 독립적으로 점검합니다.
+2. 서비스 중단, 저장 한도 도달, 통합 응답 4초 초과는 30초 지속 시 경보가 발생합니다. 웹 앱 RSS 256 MiB 초과는 1분, CPU 1분 평균 0.8코어 초과는 30초가 기준입니다. 임계치를 바꿀 때는 `prometheus/alerts.yml`과 `recovery/actions.py`를 함께 확인하세요.
+3. Alertmanager는 최초 그룹 대기 5초 뒤 내부 `POST /alerts`로 전달합니다. 복구 서버가 SQLite에 저장하고 별도 작업 스레드에서 실제 증상을 재확인합니다. 대기 중인 건은 DB, 파일, 웹 앱, Nginx 순으로 처리합니다.
+4. 중단·메모리·지연은 해당 서비스만 최대 2회 재시작합니다. 저장 공간은 시연용 `.junk`만 정리합니다. CPU, 통합 상태 실패, 수집 실패는 알림만 기록합니다.
+5. 같은 경보 ID와 시작 시각은 한 번만 처리합니다. 조치 후 5분 내 같은 서비스의 추가 조치는 차단합니다. 실패 또는 차단 시 `ManualIntervention` 경보를 확인하고 담당자가 직접 조치하세요. 외부 메신저 전송은 설정되어 있지 않습니다.
+
+다음 명령으로 웹 장애 중에도 최근 100건을 확인합니다. `resolved`는 Alertmanager의 해제 통보 시각(Unix 초)이며 복구 직후에는 비어 있을 수 있습니다. 해제된 기록은 30일 뒤 다음 수신 때 정리합니다.
+
+```cmd
+docker compose exec -T recovery python -c "import requests; print(requests.get('http://127.0.0.1:8080/events').json())"
+```
+
+| 결과 | 의미 |
+|---|---|
+| `pending`, `running` | 대기, 처리 중 |
+| `dry_run`, `notify`, `skipped` | 기록 전용, 알림 전용, 증상 해소 등으로 생략 |
+| `restarted`, `cleaned` | 재시작 후 재확인 성공, 시연용 파일 정리 성공 |
+| `cooldown`, `escalated` | 반복 조치 차단, 자동 조치 실패 또는 중단 |
+
+### 테스트와 시연
+
+Docker와 Python 3 환경에서 `python scripts/check.py`로 Compose 설정, Prometheus 규칙, Alertmanager 설정, 복구 단위 테스트를 검사합니다.
+실제 시연은 자동 복구 모드에서 `docker compose stop db`로 시작하세요. 1~2분 동안 Grafana와 복구 로그에서 DB 장애와 `restarted`를 확인한 뒤 `curl http://localhost/health`에서 `db: ok`를 확인합니다. 웹 포트를 바꿨다면 해당 포트로 접속하세요.
+
 ## 모니터링
 
 - Prometheus가 web-app, file, nginx-exporter, mysqld-exporter, Node Exporter, cAdvisor의 메트릭을 15초마다 수집합니다.
 - Prometheus UI의 **Status → Targets**에서 각 수집 대상 상태를 확인할 수 있고, `up` 지표가 1이면 수집 성공, 0이면 실패입니다.
-- Node Exporter는 호스트 네트워크를 사용하므로 서버 방화벽/클라우드 보안 그룹에서 **9100 포트를 외부에 허용하지 마세요**.
+- Node Exporter는 내부 네트워크에서만 수집합니다. Docker Desktop에서는 Linux VM의 자원과 데이터 디스크를 표시합니다. 네트워크 지표는 컨테이너 기준입니다.
 - cAdvisor는 Docker 및 호스트의 cgroup 정보를 읽기 위해 호스트 경로를 마운트하고 높은 권한으로 실행됩니다. 신뢰하는 서버에서만 사용하고, 8080 포트는 외부에 공개하지 마세요.
 - Prometheus 데이터는 `prometheus-data` 볼륨에 저장되며 보관 기간은 15일, 최대 저장 크기는 2GB입니다.
 - 서버 밖에서 Prometheus UI를 보려면 로컬 PC에서 SSH 포트 전달을 엽니다: `ssh -L 9090:127.0.0.1:9090 사용자@서버주소` 후 PC 브라우저에서 `http://127.0.0.1:9090`에 접속합니다.
 
 ## 화면
 
-- **실시간 상태**: 웹·파일·DB 카드 3개 (5초마다 확인). 장애가 나면 카드가 반전되고, 원인 서버를 확인할 수 없으면 점선으로 표시
-- **자료실**: 글 + 첨부파일(최대 10MB) 올리기·내려받기. 서버가 멈추면 상황별 안내 문구
-- **구조**: "어디가 멈추면 무엇이 멈추는지" 표
+- **서버 운영 대시보드**에서 호스트, Nginx, 웹 앱, 파일, DB 상태를 15초마다 갱신합니다.
+- **Grafana**에서 웹 서비스가 중단되어도 독립적으로 경보와 지표를 확인할 수 있습니다.
+- **자료실 API**는 `/api/posts`와 `/api/files/<file_id>`로 게시물과 첨부파일을 다룹니다.
 
 ## 팀원용 연동 정보
 
@@ -73,26 +116,13 @@ docker compose ps
 | mysqld-exporter | `mysqld-exporter:9104/metrics` | 없음 |
 | Prometheus | `prometheus:9090` | `127.0.0.1:9090` (서버 로컬만) |
 | cAdvisor | `cadvisor:8080/metrics` | 없음 |
-| Node Exporter | 호스트 네트워크 `:9100/metrics` | Compose 포트 매핑 없음; 방화벽에서 외부 차단 |
+| Node Exporter | `node-exporter:9100/metrics` | 없음 |
+| Blackbox Exporter | `blackbox:9115/probe` | 없음 |
+| Grafana | `grafana:3000` | 로컬 3000 |
+| Alertmanager | `alertmanager:9093` | 로컬 9093 |
+| recovery | `recovery:8080` | 없음 |
 
-Grafana·복구 서버는 같은 compose에 서비스로 추가하고 `networks: [back]`을 붙이면 위 주소로 접근돼요.
-따로 띄우려면 외부 네트워크 `noshut_back`에 연결하세요.
-
-### Prometheus 수집 대상 (문성준)
-```yaml
-scrape_configs:
-  - job_name: web-app
-    static_configs: [{ targets: ["web-app:5000"] }]
-  - job_name: file
-    static_configs: [{ targets: ["file:5000"] }]
-  - job_name: nginx
-    static_configs: [{ targets: ["nginx-exporter:9113"] }]
-  - job_name: mysql
-    static_configs: [{ targets: ["mysqld-exporter:9104"] }]
-```
-- **blackbox_exporter로 `http://web/health`를 확인**하세요. web 컨테이너의 Docker 헬스체크는 nginx 자체만 보기 때문에,
-  앱이 죽어도 `healthy`로 보여요. 서비스 전체 상태는 `/health`가 기준이에요.
-- 컨테이너별 CPU·메모리는 cAdvisor 추가를 추천해요.
+전체 수집 설정은 `prometheus/prometheus.yml`에 있습니다. Docker의 web 헬스체크는 nginx만 확인하며, 통합 상태는 Blackbox Exporter가 `http://web/health`로 확인합니다.
 
 ### 헬스체크
 | 경로 | 설명 |
@@ -135,7 +165,7 @@ scrape_configs:
 ./scripts/chaos.sh start file     # 다시 시작
 ./scripts/chaos.sh fill 300       # 파일 서버 저장 공간 채우기 (한도까지만)
 ./scripts/chaos.sh clean          # 채운 공간 정리
-./scripts/chaos.sh cpu 60         # 웹 앱 CPU 부하
+./scripts/chaos.sh cpu 120        # 웹 앱 CPU 부하
 ./scripts/chaos.sh leak 300       # 웹 앱 메모리 누수
 ./scripts/chaos.sh slow 5000      # 웹 앱 응답 지연
 ./scripts/chaos.sh reset          # cpu / leak / slow 초기화
@@ -143,17 +173,17 @@ scrape_configs:
 ./scripts/chaos.sh fix-nginx      # 원상 복구
 ```
 
-| 시나리오 | 화면 | `/health` | 기대하는 복구 |
+| 시나리오 | 영향 | `/health` | 기대하는 복구 |
 |---|---|---|---|
 | `stop web` | 사이트 접속 불가 | 응답 없음 | nginx 재시작 |
-| `stop web-app` | 웹 카드 장애, 파일·DB 확인 불가 | 502 | 웹 앱 재시작 |
+| `stop web-app` | 대시보드 연결 끊김 | 502 | 웹 앱 재시작 |
 | `stop file` | 파일 카드 장애. 목록은 보이고 **첨부 없는 글만** 올라감, 다운로드 실패 | 503, `file: fail` | 파일 서버 재시작 |
-| `fill` | 파일 카드 장애 "저장 공간 가득 참", 업로드만 실패 | 503, `file: fail`, 사용률 100% | **재시작 X → 디스크 정리** |
+| `fill` | 파일 카드 장애, 저장 공간 100%, 업로드만 실패 | 503, `file: fail`, 사용률 100% | **재시작 X → 디스크 정리** |
 | `stop db` | DB 카드 장애, 목록·업로드·다운로드 실패 | 503, `db: fail` | DB 재시작 (웹 앱은 건드리지 않기) |
 | `cpu` | 정상 (느려질 수 있음) | 200 | **알림만** |
 | `leak` | 정상 | 200 | 임계치 넘으면 웹 앱 재시작 |
-| `slow 5000` | 웹 카드 장애 (504) | 504 | 원인 확인 후 재시작 |
-| `break-nginx` | 사이트 접속 불가 | 응답 없음 | 재시작 반복 실패 → **설정 롤백 또는 사람 호출** |
+| `slow 5000` | 응답 지연 | 200 가능 (nginx 제한 6초) | 지연 재확인 후 웹 앱 재시작 |
+| `break-nginx` | 사이트 접속 불가 | 응답 없음 | 재시작 반복 실패 → **담당자 경보 후 수동 fix-nginx** |
 
 ## 보안 메모
 
@@ -180,9 +210,14 @@ db/init/01-schema.sql     posts 테이블
 db/init/02-exporter-user.sh
 db/conf/my.cnf
 scripts/chaos.sh
+recovery/                 경보 처리, 복구, 이력
+prometheus/               수집 대상, 서비스 점검과 경보 규칙
+alertmanager/             경보 전송
+grafana/                  자동 등록할 대시보드와 데이터 소스
+scripts/check.py          설정과 복구 테스트
 ```
 
 ## TODO
-- [ ] Grafana·Alertmanager 추가 (문성준)
-- [ ] 복구 서버 추가 (duskwest)
+- [x] Grafana·Alertmanager 추가 (문성준)
+- [x] 복구 서버 추가 (duskwest)
 - [ ] 호스팅

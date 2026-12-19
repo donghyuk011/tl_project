@@ -340,13 +340,22 @@ def _service_metric_values(rows):
 @app.get("/api/dashboard")
 def dashboard():
     health_body, _ = _health_snapshot()
+
+    # Docker Desktop may expose its data disk without a root filesystem metric.
+    def disk_query(field):
+        metric = f"node_filesystem_{field}_bytes"
+        return (
+            f'sum({metric}{{job="host",mountpoint="/",fstype!~"tmpfs|overlay"}}) or '
+            f'max({metric}{{job="host",mountpoint="/mnt/docker-desktop-disk"}})'
+        )
+
     expressions = {
         "host_up": 'up{job="host"}',
         "host_cpu": '100 * (1 - avg(rate(node_cpu_seconds_total{job="host",mode="idle"}[1m])))',
         "memory_total": 'node_memory_MemTotal_bytes{job="host"}',
         "memory_available": 'node_memory_MemAvailable_bytes{job="host"}',
-        "disk_total": 'sum(node_filesystem_size_bytes{job="host",mountpoint="/",fstype!~"tmpfs|overlay"})',
-        "disk_available": 'sum(node_filesystem_avail_bytes{job="host",mountpoint="/",fstype!~"tmpfs|overlay"})',
+        "disk_total": disk_query("size"),
+        "disk_available": disk_query("avail"),
         "uptime": 'node_time_seconds{job="host"} - node_boot_time_seconds{job="host"}',
         "load1": 'node_load1{job="host"}',
         "container_cpu": 'sum by (name) (rate(container_cpu_usage_seconds_total{image!=""}[1m])) * 100',

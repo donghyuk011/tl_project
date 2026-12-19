@@ -115,9 +115,53 @@ services:
       - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
       - prometheus-data:/prometheus
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+    networks: [back]
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:12.3.1
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/noshut.json
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    networks: [back]
+    restart: unless-stopped
+
+  blackbox:
+    image: prom/blackbox-exporter:v0.27.0
+    command: ["--config.file=/etc/blackbox.yml"]
+    volumes:
+      - ./prometheus/blackbox.yml:/etc/blackbox.yml:ro
+    networks: [back]
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--storage.path=/alertmanager", "--cluster.listen-address="]
+    ports:
+      - "127.0.0.1:${ALERTMANAGER_PORT:-9093}:9093"
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-data:/alertmanager
+    networks: [back]
+    restart: unless-stopped
+
+  recovery:
+    build: ./recovery
+    environment:
+      COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME}
+      RECOVERY_ENABLED: "false"
+    volumes:
+      - recovery-data:/data
     networks: [back]
     restart: unless-stopped
 
@@ -125,10 +169,10 @@ services:
     image: quay.io/prometheus/node-exporter:v1.13.1
     command:
       - --path.rootfs=/host
-    network_mode: host
+    networks: [back]
     pid: host
     volumes:
-      - "/:/host:ro,rslave"
+      - "/:/host:ro"
     restart: unless-stopped
 
   cadvisor:
@@ -154,3 +198,6 @@ volumes:
   db-data:
   file-data:
   prometheus-data:
+  alertmanager-data:
+  recovery-data:
+  grafana-data:
